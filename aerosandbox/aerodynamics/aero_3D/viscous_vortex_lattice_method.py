@@ -751,7 +751,11 @@ class ViscousVortexLatticeMethod(ExplicitAnalysis):
 
         Res = self.op_point.reynolds(chords)
         n_sections = len(self.airfoils)
-        Cdps = self._evaluate_section_cdp(Res[:n_sections], self.local_cl)
+        if self.viscous:
+            Cdps = self._evaluate_section_cdp(Res[:n_sections], self.local_cl)
+        else:
+            # Viscosity disabled: zero profile drag removes it from force, drag, and moment
+            Cdps = np.zeros(n_sections)
 
         Dps = (
             2  # to account for both sides

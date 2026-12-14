@@ -146,6 +146,31 @@ class VortexLatticeMethod(ExplicitAnalysis):
             + "\n)"
         )
 
+    def solve_cl(
+        self,
+        CL_target: float,
+        alpha_bracket: tuple = (-10.0, 25.0),
+        maxiter: int = 50,
+    ) -> dict[str, Any]:
+        """Trim to a target lift coefficient by solving for angle of attack [deg].
+
+        Sets `op_point.alpha` to the solution and returns the converged `run()` result
+        dict with an added 'alpha' key.
+        """
+        from scipy import optimize
+
+        def residual(alpha):
+            self.op_point.alpha = alpha
+            return self.run()["CL"] - CL_target
+
+        sol = optimize.root_scalar(
+            residual, bracket=list(alpha_bracket), method="brentq", maxiter=maxiter
+        )
+        self.op_point.alpha = sol.root
+        result = self.run()
+        result["alpha"] = sol.root
+        return result
+
     def run(self) -> dict[str, Any]:
         """
         Compute the aerodynamic forces.
