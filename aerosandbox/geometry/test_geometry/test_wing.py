@@ -134,5 +134,79 @@ def test_aerodynamic_center_with_symbolic_geometry():
     assert np.all(np.isfinite(sol(ac)))
 
 
+def arched_wing(n_ribs: int = 9) -> Wing:
+    """Tapered, twisted wing on a circular arc in the front view (ribs equally spaced in arc
+    length), with two different airfoils."""
+    R = 5.0
+    theta = np.linspace(0, np.pi / 3, n_ribs)
+    return Wing(
+        xsecs=[
+            WingXSec(
+                xyz_le=np.array([0.1 * i, R * np.sin(t), R * np.cos(t) - R]),
+                chord=2.0 - 1.2 * (i / (n_ribs - 1)) ** 2,
+                twist=5.0 - 3.0 * (i / (n_ribs - 1)) ** 3,
+                airfoil=Airfoil("naca2412") if i < n_ribs // 2 else Airfoil("naca0012"),
+            )
+            for i, t in enumerate(theta)
+        ],
+        symmetric=True,
+    )
+
+
+def _arc_length_yz(wing: Wing):
+    le = np.array([np.asarray(xsec.xyz_le, dtype=float) for xsec in wing.xsecs])
+    return np.concatenate([[0.0], np.cumsum(np.hypot(np.diff(le[:, 1]), np.diff(le[:, 2])))])
+
+
+def test_resample_sections_endpoints_and_spacing():
+    wing = arched_wing()
+    new = wing.resample_sections(20)
+    assert len(new.xsecs) == 21
+    assert new.symmetric
+    assert np.allclose(new.xsecs[0].xyz_le, wing.xsecs[0].xyz_le)
+    assert np.allclose(new.xsecs[-1].xyz_le, wing.xsecs[-1].xyz_le)
+    ds = np.diff(_arc_length_yz(new))
+    assert np.all(ds > 0)
+    assert ds[-1] < 0.6 * ds[0]  # default blend: clustered toward the tip
+    ds_sine = np.diff(_arc_length_yz(wing.resample_sections(20, tip_clustering=1.0)))
+    assert ds_sine[-1] < 0.1 * ds_sine[0]  # pure sine spacing
+    ds_uniform = np.diff(_arc_length_yz(wing.resample_sections(20, tip_clustering=0.0)))
+    assert ds_uniform.max() / ds_uniform.min() < 1.2  # near uniform (PCHIP arc vs polyline)
+
+
+def test_resample_sections_reproduces_xsecs():
+    # with linear spacing and 8 sub-sections per cell, every original xsec is a station
+    wing = arched_wing()
+    for interpolation in ("pchip", "linear"):
+        new = wing.resample_sections(
+            64, spacing_function=np.linspace, interpolation=interpolation
+        )
+        for i, xsec in enumerate(wing.xsecs):
+            n = new.xsecs[8 * i]
+            assert np.allclose(n.xyz_le, xsec.xyz_le, atol=1e-9)
+            assert n.chord == pytest.approx(xsec.chord)
+            assert n.twist == pytest.approx(xsec.twist)
+
+
+def test_resample_sections_geometry():
+    wing = arched_wing()
+    new = wing.resample_sections(40)
+    assert new.area() == pytest.approx(wing.area(), rel=0.01)
+    chords = np.array([xsec.chord for xsec in new.xsecs])
+    twists = np.array([xsec.twist for xsec in new.xsecs])
+    # PCHIP does not overshoot monotonic data
+    assert np.all(np.diff(chords) <= 1e-12)
+    assert np.all(np.diff(twists) <= 1e-12)
+
+
+def test_resample_sections_invalid():
+    with pytest.raises(ValueError):
+        arched_wing().resample_sections(0)
+    with pytest.raises(ValueError):
+        arched_wing().resample_sections(10, interpolation="cubic")
+    with pytest.raises(ValueError):
+        arched_wing().resample_sections(10, tip_clustering=1.5)
+
+
 if __name__ == "__main__":
     pytest.main()

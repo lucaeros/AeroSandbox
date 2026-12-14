@@ -1467,6 +1467,131 @@ class Wing(AeroSandboxObject):
             analysis_specific_options=self.analysis_specific_options,
         )
 
+    def resample_sections(
+        self,
+        n_sections: int,
+        spacing_function: Callable[[float, float, int], np.ndarray] = None,
+        interpolation: Literal["pchip", "linear"] = "pchip",
+        tip_clustering: float = 0.5,
+    ) -> "Wing":
+        """
+        Generate a new Wing whose cross-sections are resampled along the curvilinear span,
+        independently of the original xsec layout.
+
+        Unlike `subdivide_sections` (which splits each existing section into equal parts), this
+        places `n_sections` new sections over the whole span with the given spacing - by default
+        a blend of uniform and sine spacing, clustered toward the tip - and interpolates the
+        geometry between the original xsecs.
+
+        The span parameter is the arc length of the leading edges in the front view (y, z),
+        from the first xsec. Twist (which rotates about the leading edge) and x-shifts of the
+        leading edges do not change it, so the new section locations and blended airfoils stay
+        the same under such design changes.
+
+        Parameters
+        ----------
+        n_sections : int
+            Number of sections (spanwise panels) of the new Wing. It has `n_sections + 1` xsecs.
+        spacing_function : Callable[[float, float, int], np.ndarray], optional
+            Takes (start, stop, num) and returns the span stations. Overrides `tip_clustering`.
+        interpolation : {"pchip", "linear"}, optional
+            Interpolation of the leading-edge position, chord and twist between the original
+            xsecs. "pchip" (default) is a piecewise cubic Hermite interpolant: it passes through
+            every original xsec, is smooth (C1) and does not overshoot. "linear" keeps the
+            original faceted geometry.
+
+            Airfoils are always blended linearly between the two bracketing original xsecs.
+        tip_clustering : float, optional
+            Used when `spacing_function` is not given. Stations are
+            `(1 - tip_clustering) * uniform + tip_clustering * sine`, with the sine spacing
+            clustered at the tip (`np.sinspace(..., reverse_spacing=True)`): 0 is uniform, 1 is
+            pure sine (half-cosine) spacing. Default 0.5. Pure sine spacing makes the last
+            panels very narrow; with many spanwise panels and fine chordwise paneling the
+            vortex-lattice system can then become ill-conditioned near the tip, which the
+            blend avoids.
+
+        Returns
+        -------
+        Wing
+            A new Wing with `n_sections + 1` xsecs. The first and last xsecs are the original
+            first and last xsecs.
+        """
+        import numpy as _onp
+        from scipy.interpolate import PchipInterpolator
+
+        if not (isinstance(n_sections, int) and n_sections >= 1):
+            raise ValueError("`n_sections` must be an integer greater than or equal to 1.")
+        if len(self.xsecs) < 2:
+            raise ValueError("The Wing needs at least 2 xsecs to be resampled.")
+        if spacing_function is None:
+            if not 0 <= tip_clustering <= 1:
+                raise ValueError("`tip_clustering` must be between 0 and 1.")
+
+            def spacing_function(start, stop, num):
+                return (1 - tip_clustering) * _onp.linspace(
+                    start, stop, num
+                ) + tip_clustering * _onp.asarray(
+                    np.sinspace(start, stop, num, reverse_spacing=True)
+                )
+
+        les = _onp.array([_onp.asarray(xsec.xyz_le, dtype=float) for xsec in self.xsecs])
+        chords = _onp.array([float(xsec.chord) for xsec in self.xsecs])
+        twists = _onp.array([float(xsec.twist) for xsec in self.xsecs])
+        s_xsecs = _onp.concatenate(
+            [[0.0], _onp.cumsum(_onp.hypot(_onp.diff(les[:, 1]), _onp.diff(les[:, 2])))]
+        )
+        if not _onp.all(_onp.diff(s_xsecs) > 0):
+            raise ValueError(
+                "xsecs must have distinct (y, z) leading-edge positions to be resampled."
+            )
+
+        s_new = _onp.asarray(spacing_function(0.0, s_xsecs[-1], n_sections + 1), dtype=float)
+        s_new[0], s_new[-1] = 0.0, s_xsecs[-1]
+
+        values = _onp.column_stack([les, chords, twists])  # x, y, z, chord, twist
+        if interpolation == "pchip":
+            new_values = PchipInterpolator(s_xsecs, values, axis=0)(s_new)
+        elif interpolation == "linear":
+            new_values = _onp.column_stack(
+                [_onp.interp(s_new, s_xsecs, values[:, j]) for j in range(values.shape[1])]
+            )
+        else:
+            raise ValueError("`interpolation` must be 'pchip' or 'linear'.")
+
+        new_xsecs = [self.xsecs[0]]
+        for s, v in zip(s_new[1:-1], new_values[1:-1]):
+            k = int(_onp.clip(_onp.searchsorted(s_xsecs, s, side="right") - 1, 0, len(self.xsecs) - 2))
+            xsec_a, xsec_b = self.xsecs[k], self.xsecs[k + 1]
+            b_weight = (s - s_xsecs[k]) / (s_xsecs[k + 1] - s_xsecs[k])
+
+            if xsec_a.airfoil == xsec_b.airfoil or b_weight <= 0:
+                blended_airfoil = xsec_a.airfoil
+            elif b_weight >= 1:
+                blended_airfoil = xsec_b.airfoil
+            else:
+                blended_airfoil = xsec_a.airfoil.blend_with_another_airfoil(
+                    airfoil=xsec_b.airfoil, blend_fraction=b_weight
+                )
+
+            new_xsecs.append(
+                WingXSec(
+                    xyz_le=_onp.array(v[:3]),
+                    chord=float(v[3]),
+                    twist=float(v[4]),
+                    airfoil=blended_airfoil,
+                    control_surfaces=xsec_a.control_surfaces,
+                    analysis_specific_options=xsec_a.analysis_specific_options,
+                )
+            )
+        new_xsecs.append(self.xsecs[-1])
+
+        return Wing(
+            name=self.name,
+            xsecs=new_xsecs,
+            symmetric=self.symmetric,
+            analysis_specific_options=self.analysis_specific_options,
+        )
+
     def _compute_xyz_le_of_WingXSec(self, index: int):
         return self.xsecs[index].xyz_le
 

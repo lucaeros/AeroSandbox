@@ -172,6 +172,8 @@ class ViscousVortexLatticeMethod(ExplicitAnalysis):
         xtr_upper: float = 1.0,
         xtr_lower: float = 1.0,
         viscous: bool = True,
+        spanwise_resample: int = None,
+        spanwise_resample_clustering: float = 0.5,
     ):
         super().__init__()
 
@@ -186,6 +188,8 @@ class ViscousVortexLatticeMethod(ExplicitAnalysis):
         self.verbose = verbose
         self.spanwise_resolution = spanwise_resolution
         self.spanwise_spacing_function = spanwise_spacing_function
+        self.spanwise_resample = spanwise_resample
+        self.spanwise_resample_clustering = spanwise_resample_clustering
         self.chordwise_resolution = chordwise_resolution
         self.chordwise_spacing_function = chordwise_spacing_function
         self.vortex_core_radius = vortex_core_radius
@@ -224,21 +228,40 @@ class ViscousVortexLatticeMethod(ExplicitAnalysis):
                     f"airplane={self.airplane}",
                     f"op_point={self.op_point}",
                     f"xyz_ref={self.xyz_ref}",
+                    f"spanwise_resample={self.spanwise_resample}",
                 ]
             )
             + "\n)"
         )
+
+    def _analysis_wing(self, wing):
+        """Wing actually meshed by the solver.
+
+        - `spanwise_resample` set: that many sections resampled over the whole span along the
+          curvilinear span (blend of uniform and tip-clustered sine spacing, weight
+          `spanwise_resample_clustering`; PCHIP interpolation between the original xsecs), see
+          `Wing.resample_sections`. `spanwise_resolution` is then ignored.
+        - otherwise (default, no interpolation): the original xsecs, each section subdivided
+          `spanwise_resolution` times if > 1.
+        """
+        if self.spanwise_resample:
+            return wing.resample_sections(
+                int(self.spanwise_resample),
+                tip_clustering=self.spanwise_resample_clustering,
+            )
+        if self.spanwise_resolution > 1:
+            return wing.subdivide_sections(
+                ratio=self.spanwise_resolution,
+                spacing_function=self.spanwise_spacing_function,
+            )
+        return wing
 
     def _section_airfoils_and_chords(self):
         """Blended airfoil + reference chord of each spanwise section, in run()'s order."""
         airfoils: List[Airfoil] = []
         chords_full = []
         for wing in self.airplane.wings:
-            if self.spanwise_resolution > 1:
-                wing = wing.subdivide_sections(
-                    ratio=self.spanwise_resolution,
-                    spacing_function=self.spanwise_spacing_function,
-                )
+            wing = self._analysis_wing(wing)
             for xsec_a, xsec_b in zip(wing.xsecs[:-1], wing.xsecs[1:]):
                 airfoils.append(
                     xsec_a.airfoil.blend_with_another_airfoil(
@@ -401,11 +424,7 @@ class ViscousVortexLatticeMethod(ExplicitAnalysis):
             is_trailing_edge = []
             airfoils: List[Airfoil] = []
             for wing in self.airplane.wings:
-                if self.spanwise_resolution > 1:
-                    wing = wing.subdivide_sections(
-                        ratio=self.spanwise_resolution,
-                        spacing_function=self.spanwise_spacing_function,
-                    )
+                wing = self._analysis_wing(wing)
                 points, faces = wing.mesh_thin_surface(
                     method="quad",
                     chordwise_resolution=self.chordwise_resolution,
@@ -457,11 +476,7 @@ class ViscousVortexLatticeMethod(ExplicitAnalysis):
             # trapezoidal geometry with only 1 panel chordwise (viscous build-up)
             vp_fl, vp_bl, vp_br, vp_fr = [], [], [], []
             for wing in self.airplane.wings:
-                if self.spanwise_resolution > 1:
-                    wing = wing.subdivide_sections(
-                        ratio=self.spanwise_resolution,
-                        spacing_function=self.spanwise_spacing_function,
-                    )
+                wing = self._analysis_wing(wing)
                 points, faces = wing.mesh_thin_surface(
                     method="quad", chordwise_resolution=1, add_camber=False
                 )
