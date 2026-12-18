@@ -208,5 +208,91 @@ def test_resample_sections_invalid():
         arched_wing().resample_sections(10, tip_clustering=1.5)
 
 
+def _te_points(wing: Wing):
+    return np.array([wing._compute_xyz_te_of_WingXSec(i) for i in range(len(wing.xsecs))])
+
+
+def _pitched_copy(wing: Wing, angle_deg: float, origin):
+    """Rigid rotation of the wing about the geometry y-axis through `origin` (nose up for
+    angle > 0), rebuilt from its leading and trailing edges."""
+    th = np.radians(angle_deg)
+    R = np.array([[np.cos(th), 0, np.sin(th)], [0, 1, 0], [-np.sin(th), 0, np.cos(th)]])
+    origin = np.asarray(origin, dtype=float)
+    rot = lambda p: (np.asarray(p, dtype=float) - origin) @ R.T + origin
+    te = np.array([rot(p) for p in _te_points(wing)])
+    new = Wing(
+        xsecs=[
+            WingXSec(xyz_le=rot(xsec.xyz_le), chord=xsec.chord, twist=xsec.twist,
+                     airfoil=xsec.airfoil)
+            for xsec in wing.xsecs
+        ],
+        symmetric=wing.symmetric,
+    )
+    return new.orient_xsecs_to_trailing_edges(te), rot
+
+
+def test_in_plane_rotation_default_is_unchanged():
+    wing = arched_wing()
+    pts0, faces0 = wing.mesh_thin_surface(method="quad", chordwise_resolution=4)
+    for xsec in wing.xsecs:
+        xsec.in_plane_rotation = 0.0
+    pts1, faces1 = wing.mesh_thin_surface(method="quad", chordwise_resolution=4)
+    assert np.array_equal(pts0, pts1) and np.array_equal(faces0, faces1)
+    assert "in_plane_rotation" not in repr(wing.xsecs[0])
+
+
+def test_orient_xsecs_to_trailing_edges():
+    wing = arched_wing()
+    te = _te_points(wing)
+    twists = np.array([xsec.twist for xsec in wing.xsecs])
+    # an asb wing oriented to its own trailing edges: unchanged, no in-plane rotation
+    wing.orient_xsecs_to_trailing_edges(te)
+    assert np.allclose([xsec.twist for xsec in wing.xsecs], twists, atol=1e-9)
+    assert np.allclose([xsec.in_plane_rotation for xsec in wing.xsecs], 0.0, atol=1e-9)
+    # pitched as a whole: the ribs need an in-plane rotation, trailing edges reproduced
+    pitched, rot = _pitched_copy(wing, 3.0, wing.xsecs[0].xyz_le)
+    assert np.allclose(_te_points(pitched), [rot(p) for p in te], atol=1e-9)
+    psi = np.array([xsec.in_plane_rotation for xsec in pitched.xsecs])
+    assert np.abs(psi).max() > 1.0
+    assert "in_plane_rotation" in repr(pitched.xsecs[-1])
+    with pytest.raises(ValueError):
+        wing.orient_xsecs_to_trailing_edges(te[:-1])
+
+
+def test_in_plane_rotation_carried_by_subdivide_and_resample():
+    pitched, _ = _pitched_copy(arched_wing(), 3.0, [0, 0, 0])
+    psi = np.array([xsec.in_plane_rotation for xsec in pitched.xsecs])
+    sub = pitched.subdivide_sections(2)
+    assert np.allclose([xsec.in_plane_rotation for xsec in sub.xsecs[::2]], psi)
+    res = pitched.resample_sections(64, spacing_function=np.linspace)
+    psi_res = np.array([xsec.in_plane_rotation for xsec in res.xsecs])
+    assert psi_res[0] == pytest.approx(psi[0]) and psi_res[-1] == pytest.approx(psi[-1])
+    assert np.abs(psi_res).max() == pytest.approx(np.abs(psi).max(), rel=0.02)
+
+
+def test_pitched_wing_same_aerodynamics():
+    """A wing pitched 3 deg nose up, rebuilt from its LE/TE, at alpha - 3 gives the same
+    forces and moments as the original at alpha (symmetric airfoil, wake along the wind)."""
+    import aerosandbox as asb
+
+    wing = arched_wing()
+    for xsec in wing.xsecs:
+        xsec.airfoil = Airfoil("naca0012")
+    ref = np.array([0.5, 0.0, -1.0])
+    pitched, rot = _pitched_copy(wing, 3.0, [0, 0, 0])
+    out = []
+    for w_, ref_, shift in ((wing, ref, 0.0), (pitched, rot(ref), -3.0)):
+        airplane = asb.Airplane(wings=[w_], xyz_ref=list(ref_), s_ref=10.0, c_ref=1.5, b_ref=10.0)
+        r = asb.VortexLatticeMethod(
+            airplane=airplane,
+            op_point=asb.OperatingPoint(velocity=10, alpha=4.0 + shift),
+            spanwise_resolution=1,  # meshed on the xsecs (subdividing interpolates angles)
+            chordwise_resolution=6,
+            align_trailing_vortices_with_wind=True,
+        ).run()
+        out.append([float(r["CL"]), float(r["CD"]), float(r["Cm"])])
+    assert np.allclose(out[0], out[1], rtol=1e-6, atol=1e-9)
+
+
 if __name__ == "__main__":
     pytest.main()

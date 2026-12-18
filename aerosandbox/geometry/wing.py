@@ -1455,6 +1455,10 @@ class Wing(AeroSandboxObject):
                         airfoil=blended_airfoil,
                         control_surfaces=xsec_a.control_surfaces,
                         analysis_specific_options=xsec_a.analysis_specific_options,
+                        in_plane_rotation=(
+                            getattr(xsec_a, "in_plane_rotation", 0.0) * a_weight
+                            + getattr(xsec_b, "in_plane_rotation", 0.0) * b_weight
+                        ),
                     )
                 )
 
@@ -1537,6 +1541,9 @@ class Wing(AeroSandboxObject):
         les = _onp.array([_onp.asarray(xsec.xyz_le, dtype=float) for xsec in self.xsecs])
         chords = _onp.array([float(xsec.chord) for xsec in self.xsecs])
         twists = _onp.array([float(xsec.twist) for xsec in self.xsecs])
+        rotations = _onp.array(
+            [float(getattr(xsec, "in_plane_rotation", 0.0)) for xsec in self.xsecs]
+        )
         s_xsecs = _onp.concatenate(
             [[0.0], _onp.cumsum(_onp.hypot(_onp.diff(les[:, 1]), _onp.diff(les[:, 2])))]
         )
@@ -1548,7 +1555,8 @@ class Wing(AeroSandboxObject):
         s_new = _onp.asarray(spacing_function(0.0, s_xsecs[-1], n_sections + 1), dtype=float)
         s_new[0], s_new[-1] = 0.0, s_xsecs[-1]
 
-        values = _onp.column_stack([les, chords, twists])  # x, y, z, chord, twist
+        values = _onp.column_stack([les, chords, twists, rotations])
+        # x, y, z, chord, twist, in_plane_rotation
         if interpolation == "pchip":
             new_values = PchipInterpolator(s_xsecs, values, axis=0)(s_new)
         elif interpolation == "linear":
@@ -1581,6 +1589,7 @@ class Wing(AeroSandboxObject):
                     airfoil=blended_airfoil,
                     control_surfaces=xsec_a.control_surfaces,
                     analysis_specific_options=xsec_a.analysis_specific_options,
+                    in_plane_rotation=float(v[5]),
                 )
             )
         new_xsecs.append(self.xsecs[-1])
@@ -1634,12 +1643,43 @@ class Wing(AeroSandboxObject):
             in geometry axes.
         """
 
+        ### Compute the untwisted reference frame
+        xg_local = np.array([1, 0, 0])
+        yg_local, z_scale = self._compute_span_axis_of_WingXSec(index)
+
+        zg_local = np.cross(xg_local, yg_local) * z_scale
+
+        ### Rotate the section about its normal by the in-plane rotation (if any): the
+        ### chord turns inside the (x, span) plane, the normal is unchanged
+        psi = getattr(self.xsecs[index], "in_plane_rotation", 0.0)
+        try:
+            has_psi = float(psi) != 0
+        except TypeError:  # symbolic value
+            has_psi = True
+        if has_psi:
+            c_psi, s_psi = np.cos(psi * pi / 180), np.sin(psi * pi / 180)
+            xg_local, yg_local = (
+                c_psi * xg_local + s_psi * yg_local,
+                -s_psi * xg_local + c_psi * yg_local,
+            )
+
+        ### Twist the reference frame by the WingXSec twist angle
+        rot = np.rotation_matrix_3D(self.xsecs[index].twist * pi / 180, yg_local)
+        xg_local = rot @ xg_local
+        zg_local = rot @ zg_local
+
+        return xg_local, yg_local, zg_local
+
+    def _compute_span_axis_of_WingXSec(self, index: int):
+        """Untwisted span axis of a cross-section (unit, in the geometry Y-Z plane: the
+        bisector of the leading-edge directions to its neighbours) and the camber scale
+        factor at kinks. Shared by `_compute_frame_of_WingXSec` and
+        `orient_xsecs_to_trailing_edges`."""
+
         def project_to_YZ_plane_and_normalize(vector):
             YZ_magnitude = (vector[1] ** 2 + vector[2] ** 2) ** 0.5
             return np.array([0, vector[1], vector[2]]) / YZ_magnitude
 
-        ### Compute the untwisted reference frame
-        xg_local = np.array([1, 0, 0])
         if index == 0:
             yg_local = project_to_YZ_plane_and_normalize(
                 self.xsecs[1].xyz_le - self.xsecs[0].xyz_le
@@ -1661,15 +1701,59 @@ class Wing(AeroSandboxObject):
             yg_local = span_vector / np.linalg.norm(span_vector)
             cos_vectors = np.linalg.inner(vector_before, vector_after)
             z_scale = np.sqrt(2 / (cos_vectors + 1))
+        return yg_local, z_scale
 
-        zg_local = np.cross(xg_local, yg_local) * z_scale
+    def orient_xsecs_to_trailing_edges(self, xyz_te: ArrayLike) -> "Wing":
+        """
+        Set the chord, twist and in-plane rotation of every cross-section so that its
+        trailing edge lands exactly on the given point, the leading edge staying where it is.
 
-        ### Twist the reference frame by the WingXSec twist angle
-        rot = np.rotation_matrix_3D(self.xsecs[index].twist * pi / 180, yg_local)
-        xg_local = rot @ xg_local
-        zg_local = rot @ zg_local
+        Useful when the section geometry comes from leading and trailing edge points (e.g. a
+        CAD export) instead of AeroSandbox's chord + twist: a section whose plane does not
+        contain the geometry x-axis (e.g. the ribs of a curved wing pitched as a whole about
+        the y-axis) cannot be described by the twist alone, and needs the in-plane rotation
+        (see `WingXSec.in_plane_rotation`).
 
-        return xg_local, yg_local, zg_local
+        The chord direction c = (TE - LE) / |TE - LE| is split, in the untwisted frame of
+        the section (x, span axis yg, normal z0 = x cross yg), into
+            in_plane_rotation = atan2(c . yg, c . x)   [deg]
+            twist = asin(-c . z0)                      [deg]
+        which `_compute_frame_of_WingXSec` reproduces exactly.
+
+        Parameters
+        ----------
+        xyz_te : ArrayLike
+            Trailing edge points, shape (len(self.xsecs), 3), in geometry axes.
+
+        Returns
+        -------
+        Wing
+            self, with its cross-sections modified in place.
+        """
+        import numpy as _onp
+
+        xyz_te = _onp.asarray(xyz_te, dtype=float)
+        if xyz_te.shape != (len(self.xsecs), 3):
+            raise ValueError(
+                f"`xyz_te` must have shape ({len(self.xsecs)}, 3), got {xyz_te.shape}."
+            )
+        if len(self.xsecs) < 2:
+            raise ValueError("Need at least 2 xsecs to orient them.")
+
+        x_axis = _onp.array([1.0, 0.0, 0.0])
+        for i, (xsec, te) in enumerate(zip(self.xsecs, xyz_te)):
+            chord_vector = te - _onp.asarray(xsec.xyz_le, dtype=float)
+            chord = float(_onp.linalg.norm(chord_vector))
+            if not chord > 0:
+                raise ValueError(f"xsec {i}: trailing edge coincides with leading edge.")
+            c = chord_vector / chord
+            yg, _ = self._compute_span_axis_of_WingXSec(i)
+            yg = _onp.asarray(yg, dtype=float)
+            z0 = _onp.cross(x_axis, yg)
+            xsec.chord = chord
+            xsec.twist = float(_onp.degrees(_onp.arcsin(_onp.clip(-c @ z0, -1.0, 1.0))))
+            xsec.in_plane_rotation = float(_onp.degrees(_onp.arctan2(c @ yg, c @ x_axis)))
+        return self
 
     def _compute_frame_of_section(
         self, index: int
@@ -1730,6 +1814,7 @@ class WingXSec(AeroSandboxObject):
         airfoil: Airfoil | None = None,
         control_surfaces: list["ControlSurface"] | None = None,
         analysis_specific_options: dict[type, dict[str, Any]] | None = None,
+        in_plane_rotation: Scalar = 0.0,
         **deprecated_kwargs,
     ):
         """
@@ -1759,6 +1844,15 @@ class WingXSec(AeroSandboxObject):
             Airfoil associated with this cross-section. [aerosandbox.Airfoil]
         control_surfaces : list["ControlSurface"] | None
             A list of control surfaces in the form of ControlSurface objects.
+        in_plane_rotation : Scalar
+            Rotation of the cross-section about the local surface normal, in degrees, applied
+            before the twist: the untwisted chord turns inside the wing surface plane from the
+            geometry x-axis toward the local span direction (positive: trailing edge toward
+            +span, i.e. outboard on the right wing). The twist then acts about the rotated span
+            axis. Default 0, the usual AeroSandbox convention (untwisted chord along x).
+            Needed to represent sections whose plane does not contain the x-axis, e.g. the ribs
+            of a curved wing pitched as a whole about the geometry y-axis. See
+            `Wing.orient_xsecs_to_trailing_edges`.
         analysis_specific_options : dict[type, dict[str, Any]] | None
             Analysis-specific options are additional constants or modeling assumptions that
             should be passed on to specific analyses and associated with this specific
@@ -1850,6 +1944,7 @@ class WingXSec(AeroSandboxObject):
         self.xyz_le = np.array(xyz_le)
         self.chord = chord
         self.twist = twist
+        self.in_plane_rotation = in_plane_rotation
         self.airfoil = airfoil
         self.control_surfaces = control_surfaces
         self.analysis_specific_options = analysis_specific_options
@@ -1898,7 +1993,12 @@ class WingXSec(AeroSandboxObject):
             )
 
     def __repr__(self) -> str:
-        return f"WingXSec (Airfoil: {self.airfoil.name}, chord: {self.chord}, twist: {self.twist})"
+        rot = getattr(self, "in_plane_rotation", 0.0)
+        try:
+            extra = f", in_plane_rotation: {rot}" if float(rot) != 0 else ""
+        except TypeError:  # symbolic value
+            extra = f", in_plane_rotation: {rot}"
+        return f"WingXSec (Airfoil: {self.airfoil.name}, chord: {self.chord}, twist: {self.twist}{extra})"
 
     def translate(self, xyz: np.ndarray | Sequence[float]) -> "WingXSec":
         """
